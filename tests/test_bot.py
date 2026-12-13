@@ -119,7 +119,7 @@ class OscillatorTest(TestCase):
         self.assertEqual(
             client.tunnel_market_order.call_args.kwargs["symbol"], "BTCPERP"
         )
-        self.assertEqual(entry.quantity, Decimal("0.004"))
+        self.assertEqual(entry.quantity, Decimal("0.008"))
         client.wallet_balance.assert_called_once_with("USDC")
         client.wallet_balance.return_value = Decimal(20000)
         execute(
@@ -130,7 +130,7 @@ class OscillatorTest(TestCase):
             info,
         )
         self.assertEqual(
-            client.tunnel_market_order.call_args.args[0].quantity, Decimal("0.090")
+            client.tunnel_market_order.call_args.args[0].quantity, Decimal("0.180")
         )
         client.tunnel_market_order.reset_mock()
         client.wallet_balance.return_value = Decimal(10)
@@ -171,7 +171,7 @@ class OscillatorTest(TestCase):
         ]}]}
         settings = OrderSettings(Decimal(1), Decimal(2), execution_pair="DOGEUSDC")
         with patch.object(client, "_request", return_value=balances) as request:
-            self.assertEqual(settings.allocation(client), Decimal(540))
+            self.assertEqual(settings.allocation(client), Decimal(1080))
             request.assert_called_once_with("GET", "/v5/account/wallet-balance",
                                             {"accountType": "UNIFIED", "coin": "USDC"})
 
@@ -258,7 +258,7 @@ class OscillatorTest(TestCase):
                         self.assertEqual(record["side"], expected)
                         if expected:
                             entry = client.tunnel_market_order.call_args.args[0]
-                            self.assertEqual(entry.quantity, 1350 if pair.endswith("USDT") else 1800)
+                            self.assertEqual(entry.quantity, 2700 if pair.endswith("USDT") else 3600)
                             client.wallet_balance.assert_called_with(pair[-4:])
                         else:
                             client.tunnel_market_order.assert_not_called()

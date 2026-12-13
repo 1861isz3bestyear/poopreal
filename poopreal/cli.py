@@ -5,9 +5,10 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
@@ -38,14 +39,16 @@ class OrderSettings:
     allow_reentry: bool = True
     allowed_side: str = "Both"
 
+    ticker_count: int = 1
+
     def allocation(self, client):
         balance = client.wallet_balance(self.execution_pair[-4:])
         if not balance.is_finite() or balance <= 0:
             raise ValueError(f"No positive {self.execution_pair[-4:]} wallet balance")
-        return balance * Decimal("0.45")
+        return balance * Decimal("0.9") / self.ticker_count
 
     @classmethod
-    def load(cls, pair=None):
+    def load(cls, pair=None, ticker_count=1):
         values = [
             Decimal(os.environ[name])
             for name in ("POOPEC_STOP_PCT", "POOPEC_TARGET_PCT")
@@ -59,8 +62,7 @@ class OrderSettings:
             raise ValueError(
                 "Capital and minimum order size must be positive settlement-currency amounts"
             )
-        if pair not in {"BTCUSDC", "BTCUSDT", "DOGEUSDT", "DOGEUSDC"}:
-            raise ValueError("POOPEC_EXECUTION_PAIR must be BTCUSDC, BTCUSDT, DOGEUSDT or DOGEUSDC")
+        validate_pair(pair)
         trailing = Decimal(os.getenv("POOPEC_TRAILING_STOP_PCT", "0"))
         reentry = os.getenv("POOPEC_ALLOW_IMMEDIATE_REENTRY", "true").lower()
         allowed_side = os.getenv("POOPEC_OPEN_POSITION_SIDE", "Both")
@@ -82,6 +84,7 @@ class OrderSettings:
             capital_cap=cap,
             minimum_notional=minimum,
             execution_pair=pair,
+            ticker_count=ticker_count,
         )
 
 
@@ -97,7 +100,9 @@ def execute(client, signals, settings, journal, info, rule=None):
         "Long" if side == "Buy" else "Short",
     }:
         return None
-    prefix = {"BTCUSDT": "poopreal", "BTCUSDC": "poopreal-usdc", "DOGEUSDT": "poopreal-doge", "DOGEUSDC": "poopreal-doge-usdc"}[settings.execution_pair]
+    prefix = {"BTCUSDT": "poopreal", "BTCUSDC": "poopreal-usdc", "DOGEUSDT": "poopreal-doge", "DOGEUSDC": "poopreal-doge-usdc"}.get(settings.execution_pair)
+    if prefix is None:
+        prefix = "pr-" + hashlib.sha256(settings.execution_pair.encode()).hexdigest()[:16]
     link = f"{prefix}-{int(signals.sample.timestamp())}"
     if client.order_by_link(symbol, link):
         journal.record(candle, signals, symbol)
@@ -183,66 +188,110 @@ def cached_snapshot(path, session):
         return signals
 
 
+def validate_pair(pair):
+    if not re.fullmatch(r"[A-Z0-9]+(?:USDT|USDC)", pair):
+        raise ValueError("Choose a linear perpetual quoted in USDT or USDC")
+
+
+def configured_pairs(override):
+    listed = os.getenv("POOPEC_EXECUTION_PAIRS")
+    raw = listed if listed is not None else (override or os.getenv("POOPEC_EXECUTION_PAIR", DEFAULT_PAIR))
+    pairs = [value.strip().upper() for value in raw.split(",")]
+    for pair in pairs:
+        validate_pair(pair)
+    if len(set(pairs)) != len(pairs):
+        raise ValueError("Duplicate execution ticker")
+    if override and override not in pairs:
+        raise ValueError("--pair must be in POOPEC_EXECUTION_PAIRS")
+    return pairs
+
+
+def open_journals(stack, root, client, settings):
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = stack.enter_context((root / "portfolio.lock").open("a"))
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    legacy = root / "trades.sqlite"
+    legacy_key = None
+    if legacy.exists():
+        with closing(sqlite3.connect(legacy)) as db:
+            legacy_key, = db.execute("SELECT fingerprint FROM config").fetchone()
+    journals = {}
+    for pair, config in settings.items():
+        fields = asdict(config)
+        # Order quantities are journaled before submission. Future allocation
+        # changes must not invalidate ownership of existing positions.
+        del fields["ticker_count"]
+        data = json.dumps([client.api_key, fields], sort_keys=True, default=str)
+        key = hashlib.sha256(data.encode()).hexdigest()
+        directory = root if key == legacy_key else root / pair
+        if directory == root:
+            legacy_key = None
+        journals[pair] = stack.enter_context(trading_journal(directory, key))
+    if legacy_key is not None:
+        raise ValueError("Existing single-ticker journal does not match configured account and tickers")
+    for path in root.glob("*/trades.sqlite"):
+        if path.parent.name not in settings:
+            with closing(sqlite3.connect(path)) as db:
+                if db.execute("SELECT 1 FROM decisions WHERE phase IN ('pending','owned') LIMIT 1").fetchone():
+                    raise ValueError(f"Restore {path.parent.name} to reconcile its active journal")
+    return journals
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["observe", "account", "trade"])
-    parser.add_argument("--loop", action="store_true", help="repeat every 30 seconds")
-    parser.add_argument("--pair", choices=("BTCUSDT", "DOGEUSDT", "BTCUSDC", "DOGEUSDC"))
+    parser.add_argument("--loop", action="store_true", help="repeat evaluations")
+    parser.add_argument("--pair", type=str.upper, help="evaluate one ticker")
     args = parser.parse_args()
-    pair = args.pair or os.getenv("POOPEC_EXECUTION_PAIR", DEFAULT_PAIR).strip().upper()
-    if pair not in {"BTCUSDT", "BTCUSDC", "DOGEUSDT", "DOGEUSDC"}:
-        parser.error("Choose one supported execution pair")
-    rule = pair_rule(pair)
+    try:
+        pairs = configured_pairs(args.pair)
+    except ValueError as exc:
+        parser.error(str(exc))
+    selected = [args.pair] if args.pair else pairs
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "poopreal"
     with ExitStack() as stack:
         session = stack.enter_context(requests.Session())
         if args.command in {"account", "trade"}:
-            client = BybitLiveClient(
-                os.environ["BYBIT_API_KEY"], os.environ["BYBIT_API_SECRET"]
-            )
-            if args.command == "account":
+            client = BybitLiveClient(os.environ["BYBIT_API_KEY"], os.environ["BYBIT_API_SECRET"])
+        if args.command == "account":
+            for pair in selected:
                 symbol = client.linear_perpetual(pair)["symbol"]
                 print(json.dumps({"pair": pair, "symbol": symbol, "settlement": pair[-4:],
                                   "wallet_balance": str(client.wallet_balance(pair[-4:])),
                                   "position_open": bool(client.position(symbol)),
                                   "orders_open": client.has_open_orders(symbol)}))
-                return
-            settings = OrderSettings.load(pair)
-            fingerprint = hashlib.sha256(
-                json.dumps(
-                    [client.api_key, asdict(settings)], sort_keys=True, default=str
-                ).encode()
-            ).hexdigest()
-            directory = (
-                Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-                / "poopreal"
-            )
-            journal = stack.enter_context(trading_journal(directory, fingerprint))
+            return
+        if args.command == "trade":
+            settings = {p: OrderSettings.load(p, len(pairs)) for p in pairs}
+            journals = open_journals(stack, root, client, settings)
+            for pair in selected:
+                client.linear_perpetual(pair)
+        else:
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        due = dict.fromkeys(selected, 0.0)
         while True:
-            delay = 30
-            try:
-                if args.command == "trade":
-                    record = trade_cycle(client, settings, journal, session, rule, directory / "snapshot.json")
-                    if journal.active():
-                        delay = 2
-                else:
-                    signals = snapshot(session)
-                    record = asdict(signals) | {"side": signals.side(datetime.now(UTC), rule)}
-            except (
-                RuntimeError,
-                ValueError,
-                TypeError,
-                KeyError,
-                ArithmeticError,
-                OSError,
-                sqlite3.Error,
-                requests.RequestException,
-            ) as exc:
-                if not args.loop:
-                    raise
-                record = {"status": "paused", "reason": str(exc)}
-                delay = 2 if args.command == "trade" else 30
-            record["pair"] = pair
-            print(json.dumps(record, default=str), flush=True)
+            for pair in selected:
+                if time.monotonic() < due[pair]:
+                    continue
+                delay = 30
+                try:
+                    if args.command == "trade":
+                        journal = journals[pair]
+                        record = trade_cycle(client, settings[pair], journal, session,
+                                             shared=root / "snapshot.json")
+                        if journal.active():
+                            delay = 2
+                    else:
+                        signals = cached_snapshot(root / "snapshot.json", session)
+                        record = asdict(signals) | {"side": signals.side(datetime.now(UTC), pair_rule(pair))}
+                except (RuntimeError, ValueError, TypeError, KeyError, ArithmeticError,
+                        OSError, sqlite3.Error, requests.RequestException) as exc:
+                    if not args.loop:
+                        raise
+                    record = {"status": "paused", "reason": str(exc)}
+                    delay = 2 if args.command == "trade" else 30
+                print(json.dumps(record | {"pair": pair}, default=str), flush=True)
+                due[pair] = time.monotonic() + delay
             if not args.loop:
                 return
-            time.sleep(delay)
+            time.sleep(max(0, min(due.values()) - time.monotonic()))
