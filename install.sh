@@ -12,7 +12,7 @@ cat > "$HOME/.config/systemd/user/poopreal.service" <<UNIT
 [Unit]
 Description=Bybit mainnet trader
 [Service]
-EnvironmentFile="%h/.config/poopreal/live.env"
+EnvironmentFile=%h/.config/poopreal/live.env
 ExecStart="$project/.venv/bin/poopreal" trade --loop
 Restart=on-failure
 RestartSec=30
