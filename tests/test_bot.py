@@ -1,4 +1,6 @@
 import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest import TestCase
@@ -8,7 +10,7 @@ from poopreal.bitget import Growth
 from poopreal.cli import OrderSettings, execute
 from poopreal.client import BybitLiveClient
 from poopreal.journal import Journal
-from poopreal.signals import ConfirmationRule, Signals, snapshot
+from poopreal.signals import margin_reading, Signals, snapshot
 
 
 class OscillatorTest(TestCase):
@@ -53,23 +55,22 @@ class OscillatorTest(TestCase):
             Growth(timestamp=hour - timedelta(hours=i), growth=2)
             for i in reversed(range(14))
         )
-        with patch("poopreal.signals.fetch_growth", return_value=points) as growth:
-            signals = snapshot(session)
+        with TemporaryDirectory() as directory, patch("poopreal.signals.fetch_growth", return_value=points) as growth:
+            root = Path(directory)
+            signals = snapshot(session, root)
             growth.assert_called_once_with("BTC", period="24h")
             self.assertEqual(signals.loan, 100)
             self.assertAlmostEqual(signals.bid_share, 39600 / 496)
-            self.assertEqual(signals.side(now), "Buy")
+            self.assertEqual(signals.side(datetime.now(UTC)), "Buy")
+            self.assertEqual(signals.retest, 2)
+            self.assertEqual(margin_reading(points, now + timedelta(minutes=11), root)[1], signals.loan_time)
             growth.side_effect = TimeoutError("Bitget unavailable")
-            book_only = snapshot(session)
-            self.assertIsNone(book_only.loan)
-            self.assertEqual(book_only.side(now, ConfirmationRule.FLOW), "Buy")
-            self.assertEqual(book_only.side(now, ConfirmationRule.EITHER), "Buy")
+            book["ts"] -= 11000
             with patch("poopreal.signals.load_retest_history", side_effect=ValueError("invalid kline")):
-                missing_retest = snapshot(session)
-                self.assertEqual(missing_retest.side(now, ConfirmationRule.FLOW), "Buy")
-                self.assertIsNone(missing_retest.side(now, ConfirmationRule.EITHER))
-            hourly.pop()
-            self.assertIsNone(snapshot(session).side(now))
+                missing_book = snapshot(session, root)
+                self.assertIsNone(missing_book.book_time)
+                self.assertEqual(missing_book.loan_time, signals.loan_time)
+                self.assertEqual(missing_book.side(datetime.now(UTC)), "Buy")
 
     def test_protected_sell_and_duplicate(self):
         now = datetime.now(UTC)
@@ -156,12 +157,11 @@ class OscillatorTest(TestCase):
 
     def test_book_freshness_boundary(self):
         now = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
-        for rule in ConfirmationRule:
-            for age, expected in ((600, "Buy"), (600.001, None), (-0.001, None)):
-                with self.subTest(rule=rule, age=age):
-                    book_time = now - timedelta(seconds=age)
-                    signals = Signals(now, book_time, 70, 70, 1)
-                    self.assertEqual(signals.side(now, rule), expected)
+        for age, expected in ((600, "Buy"), (600.001, None), (-0.001, None)):
+            receipt = now - timedelta(seconds=age)
+            with self.subTest(age=age):
+                self.assertEqual(Signals(now, receipt, None, 70, 2).side(now), expected)
+                self.assertEqual(Signals(now, None, 70, None, 2, receipt).side(now), expected)
 
     def test_total_settlement_wallet_includes_committed_funds(self):
         client = BybitLiveClient("", "")
@@ -227,22 +227,22 @@ class OscillatorTest(TestCase):
             "lotSizeFilter": {"minOrderQty": "1", "qtyStep": "1"},
         }
         scenarios = (
-            (None, 60, 0, "Buy", None),
-            (None, 40, -1, "Sell", "Sell"),
-            (None, 60, 1, "Buy", "Buy"),
-            (None, 40, 1, "Sell", None),
-            (None, 50, 1, None, None),
-            (70, 50, 0, "Buy", None),
-            (50, 30, -1, "Sell", "Sell"),
-            (30, 70, 1, None, None),
-            (70, 30, -1, None, None),
-            (65, 75, -1, "Buy", None),
-            (65, 75, 1, "Buy", "Buy"),
-            (50, 50, 1, None, None),
+            (None, 60, 0, "Buy"),
+            (None, 40, -1, "Sell"),
+            (None, 60, 1, "Buy"),
+            (None, 40, 1, "Sell"),
+            (None, 50, 1, None),
+            (70, 50, 0, "Buy"),
+            (50, 30, -1, "Sell"),
+            (30, 70, 1, None),
+            (70, 30, -1, None),
+            (65, 75, -1, "Buy"),
+            (65, 75, 1, "Buy"),
+            (50, 50, 1, None),
         )
         with patch("poopreal.cli.snapshot") as collect:
-            for loan, book, retest, usdt, usdc in scenarios:
-                publish_snapshot(shared, Signals(now, now, loan, book, retest))
+            for loan, book, retest, expected in scenarios:
+                publish_snapshot(shared, Signals(now, now, loan, book, retest, now))
                 for pair in ("BTCUSDT", "DOGEUSDT", "BTCUSDC", "DOGEUSDC"):
                     with self.subTest(pair=pair, loan=loan, book=book, retest=retest):
                         with patch.dict("os.environ", {
@@ -254,7 +254,6 @@ class OscillatorTest(TestCase):
                         self.addCleanup(db.close)
                         client.tunnel_market_order.reset_mock()
                         record = trade_cycle(client, settings, Journal(db, pair), None, shared=shared)
-                        expected = usdt if pair.endswith("USDT") else usdc
                         self.assertEqual(record["side"], expected)
                         if expected:
                             entry = client.tunnel_market_order.call_args.args[0]

@@ -1,6 +1,6 @@
 # poopreal
 
-Bybit mainnet trader based on poopec v1.0.0. One service evaluates each configured USDT or USDC linear perpetual and manages one position per ticker. All three oscillators use BTCUSDT data. USDC pairs additionally require the BTC spot retest confirmation. Each position uses the existing leverage, full-position SL/TP, optional trailing stops, and SQLite recovery.
+Bybit mainnet trader based on poopec v1.0.0. One service evaluates each configured USDT or USDC linear perpetual and manages one position per ticker. All three oscillators use BTCUSDT data. USDT and USDC pairs use the same one-vote Snapshot tunnel rule. Fresh book or margin at 60 or above votes long and 40 or below votes short. Opposite votes block entry. The five-hour spot retest supports either side and is optional. Book snapshots must arrive within 10 seconds. Book and margin votes expire 10 minutes after receipt. The first receipt of each new Bitget hourly reading persists across restarts. Each position uses the existing leverage, full-position SL/TP, optional trailing stops, and SQLite recovery.
 
 Set `POOPEC_EXECUTION_PAIRS=DOGEUSDT` for the default configuration. To add a ticker later, append its symbol to the comma-separated list and restart the service. Existing single-pair configurations using `POOPEC_EXECUTION_PAIR` still work. The plural setting takes precedence.
 

@@ -19,7 +19,7 @@ import requests
 from .client import BybitLiveClient, OrderPermissionDenied, PendingEntry
 from .journal import trading_journal
 from .protection import exits, positive, reconcile
-from .signals import ConfirmationRule, Signals, snapshot
+from .signals import Signals, snapshot
 
 
 DEFAULT_PAIR = "DOGEUSDT"
@@ -88,13 +88,12 @@ class OrderSettings:
         )
 
 
-def execute(client, signals, settings, journal, info, rule=None):
-    rule = rule or pair_rule(settings.execution_pair)
+def execute(client, signals, settings, journal, info):
     candle = signals.sample.isoformat()
     symbol = info["symbol"]
     if journal.processed(candle):
         return None
-    side = signals.side(datetime.now(UTC), rule)
+    side = signals.side(datetime.now(UTC))
     if not side or settings.allowed_side not in {
         "Both",
         "Long" if side == "Buy" else "Short",
@@ -126,7 +125,7 @@ def execute(client, signals, settings, journal, info, rule=None):
     )
     if client.position(symbol) or client.has_open_orders(symbol):
         raise RuntimeError("Position or outstanding order blocks entry")
-    if signals.side(datetime.now(UTC), rule) != side:
+    if signals.side(datetime.now(UTC)) != side:
         return None
     entry = PendingEntry(side=side, quantity=qty, stop=stop, target=target, link=link)
     journal.record(candle, signals, symbol, entry)
@@ -137,8 +136,7 @@ def execute(client, signals, settings, journal, info, rule=None):
         raise
 
 
-def trade_cycle(client, settings, journal, session, rule=None, shared=None):
-    rule = rule or pair_rule(settings.execution_pair)
+def trade_cycle(client, settings, journal, session, shared=None):
     info = client.linear_perpetual(settings.execution_pair)
     status = reconcile(client, journal, settings, info)
     if status:
@@ -146,21 +144,18 @@ def trade_cycle(client, settings, journal, session, rule=None, shared=None):
     if not settings.allow_reentry and journal.entered():
         return {"status": "reentry disabled"}
     signals = cached_snapshot(shared, session) if shared else snapshot(session)
-    order_id = execute(client, signals, settings, journal, info, rule)
+    order_id = execute(client, signals, settings, journal, info)
     return asdict(signals) | {
-        "side": signals.side(datetime.now(UTC), rule),
+        "side": signals.side(datetime.now(UTC)),
         "order_id": order_id,
     }
 
 
-def pair_rule(pair):
-    return ConfirmationRule.FLOW if pair.endswith("USDT") else ConfirmationRule.EITHER
-
-
 def read_snapshot(path):
     data = json.loads(path.read_text())
-    for key in ("sample", "book_time"):
-        data[key] = datetime.fromisoformat(data[key])
+    for key in ("sample", "book_time", "loan_time"):
+        if data[key] is not None:
+            data[key] = datetime.fromisoformat(data[key])
     return Signals(**data)
 
 
@@ -183,7 +178,7 @@ def cached_snapshot(path, session):
                     return signals
         except FileNotFoundError:
             pass
-        signals = snapshot(session)
+        signals = snapshot(session, path.parent)
         publish_snapshot(path, signals)
         return signals
 
@@ -278,12 +273,12 @@ def main():
                     if args.command == "trade":
                         journal = journals[pair]
                         record = trade_cycle(client, settings[pair], journal, session,
-                                             shared=root / "snapshot.json")
+                                             shared=root / "tunnel-snapshot.json")
                         if journal.active():
                             delay = 2
                     else:
-                        signals = cached_snapshot(root / "snapshot.json", session)
-                        record = asdict(signals) | {"side": signals.side(datetime.now(UTC), pair_rule(pair))}
+                        signals = cached_snapshot(root / "tunnel-snapshot.json", session)
+                        record = asdict(signals) | {"side": signals.side(datetime.now(UTC))}
                 except (RuntimeError, ValueError, TypeError, KeyError, ArithmeticError,
                         OSError, sqlite3.Error, requests.RequestException) as exc:
                     if not args.loop:
